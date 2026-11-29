@@ -19,7 +19,12 @@ from torch.distributed.tensor._collective_utils import (
     reduce_scatter_cost,
     spec_to_bytes,
 )
-from torch.distributed.tensor.placement_types import Partial, Shard
+from torch.distributed.tensor.placement_types import (
+    Partial,
+    Replicate,
+    Shard,
+    _StridedShard,
+)
 
 from .compute_estimation import compute_read_write_time
 from .nccl_cost_model import (
@@ -200,41 +205,66 @@ def redistribute_cost(
         num_devices_on_mesh_dim = mesh_topo.mesh_dim_devices[i]
         if not is_contiguous:
             cost += compute_read_write_time(comm_bytes_gb * 2 * 1024**3)
-        if current.is_shard() and target.is_replicate():
-            current = cast(Shard, current)
-            # allgather gives larger comm bytes
-            comm_bytes_gb *= num_devices_on_mesh_dim
-            cost += collective_comm_cost(
-                "allgather", int(comm_bytes_gb * 1024**3), mesh_shape, i, mesh_topo
-            )
-            if current.dim != 0:
-                # penalize cases like  S(1) -> R as there are additional compute cost
-                # which corresponds to reshuffling the whole output tensor
-                # we multiply the cost by 2 because we need to count input and output
-                # reads for the reshuffle
+        # Since torch 2.10 _StridedShard is not a Shard subclass: is_shard(),
+        # is_replicate() and is_partial() are all False for it.
+        current_strided = isinstance(current, _StridedShard)
+        target_strided = isinstance(target, _StridedShard)
+        current_shard = current_strided or current.is_shard()
+        target_shard = target_strided or target.is_shard()
+        if current_shard and (target.is_replicate() or target_shard):
+            current = cast(Shard | _StridedShard, current)
+            target = cast(Replicate | Shard | _StridedShard, target)
+            if target.is_replicate() or current_strided or target_strided:
+                # DTensor runs S -> SS, SS -> S and SS -> SS through Replicate:
+                # an all-gather, then a local slice that we treat as free
+                gathered_gb = comm_bytes_gb * num_devices_on_mesh_dim
+                cost += collective_comm_cost(
+                    "allgather", int(gathered_gb * 1024**3), mesh_shape, i, mesh_topo
+                )
+                if current.dim != 0 or current_strided:
+                    # penalize cases like S(1) -> R and SS -> R as there are additional
+                    # compute cost which corresponds to reshuffling the whole output
+                    # tensor (a _StridedShard always needs the reorder after the
+                    # gather); we multiply the cost by 2 because we need to count input
+                    # and output reads for the reshuffle
+                    compute_cost = compute_read_write_time(gathered_gb * 2 * 1024**3)
+                    cost += compute_cost
+                if target.is_replicate():
+                    comm_bytes_gb = gathered_gb
+            else:
+                target = cast(Shard, target)
+                cost += collective_comm_cost(
+                    "all_to_all",
+                    int(comm_bytes_gb * 1024**3),
+                    mesh_shape,
+                    i,
+                    mesh_topo,
+                )
+
+                num_copies = 0
+                if current.dim != 0:
+                    num_copies += 1
+
+                if target.dim != 0:
+                    num_copies += 1
+
                 compute_cost = compute_read_write_time(comm_bytes_gb * 2 * 1024**3)
-                cost += compute_cost
-        elif current.is_shard() and target.is_shard():
-            current = cast(Shard, current)
-            target = cast(Shard, target)
-            cost += collective_comm_cost(
-                "all_to_all", int(comm_bytes_gb * 1024**3), mesh_shape, i, mesh_topo
-            )
+                cost += num_copies * compute_cost
 
-            num_copies = 0
-            if current.dim != 0:
-                num_copies += 1
-
-            if target.dim != 0:
-                num_copies += 1
-
-            compute_cost = compute_read_write_time(comm_bytes_gb * 2 * 1024**3)
-            cost += num_copies * compute_cost
-
+        elif current_shard and target.is_partial():
+            # ban shard -> partial as it does not make sense to perform
+            # this redistribute
+            return float("inf")
         elif current.is_partial() and target.is_replicate():
             cost += collective_comm_cost(
                 "allreduce", int(comm_bytes_gb * 1024**3), mesh_shape, i, mesh_topo
             )
+        elif current.is_partial() and target_strided:
+            # DTensor reduces P -> SS to Replicate, then slices locally
+            cost += collective_comm_cost(
+                "allreduce", int(comm_bytes_gb * 1024**3), mesh_shape, i, mesh_topo
+            )
+            comm_bytes_gb /= num_devices_on_mesh_dim
         elif current.is_partial() and target.is_shard():
             target = cast(Shard, target)
             cost += collective_comm_cost(
@@ -253,14 +283,20 @@ def redistribute_cost(
                 cost += compute_cost
             # after reduce_scatter the comm bytes for further collectives halved.
             comm_bytes_gb /= num_devices_on_mesh_dim
-        elif current.is_shard() and target.is_partial():
-            # ban shard -> partial as it does not make sense to perform
-            # this redistribute
+        elif current.is_partial() and target.is_partial():
+            # DTensor does not convert between partial types
             return float("inf")
+        elif current.is_replicate() and target_shard:
+            # a local slice, no communication
+            pass
         elif current.is_replicate() and target.is_partial():
             # ban replicate -> partial as it does not make sense to perform
             # this redistribute in our case
             return float("inf")
+        else:
+            raise NotImplementedError(
+                f"No redistribute cost for {current} -> {target} on mesh dim {i}"
+            )
 
         # once we redistribute across one mesh dim, assume the output
         # is now contiguous. This is generally the case for most operations,
